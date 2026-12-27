@@ -1,0 +1,13 @@
+services:
+  api:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      ETL_DATABASE_PATH: /data/etl.db
+      ETL_MAX_RETRIES: "3"
+    volumes:
+      - etl-data:/data
+
+volumes:
+  etl-data:
