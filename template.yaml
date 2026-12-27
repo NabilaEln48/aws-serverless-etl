@@ -1,0 +1,276 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Serverless ETL: S3-triggered Lambda extract/transform/load with
+  content-hash idempotency, SQS dead-letter queue, EventBridge schedule,
+  DynamoDB run tracking, partitioned S3 output, and CloudWatch alarms.
+
+Parameters:
+  Stage:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+  AlarmEmail:
+    Type: String
+    Default: ""
+    Description: Optional email for alarm notifications (leave empty to skip SNS subscription)
+
+Globals:
+  Function:
+    Runtime: python3.12
+    MemorySize: 512
+    Timeout: 120
+    Tracing: Active
+    Environment:
+      Variables:
+        STAGE: !Ref Stage
+        INPUT_BUCKET: !Ref InputBucket
+        OUTPUT_BUCKET: !Ref OutputBucket
+        DLQ_URL: !Ref DeadLetterQueue
+        TABLE_NAME: !Ref RunTable
+
+Resources:
+  # ------------------------------------------------------------------ storage
+  InputBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "etl-input-${Stage}-${AWS::AccountId}"
+      VersioningConfiguration:
+        Status: Enabled
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-raw-after-90-days
+            Status: Enabled
+            Prefix: incoming/
+            ExpirationInDays: 90
+
+  OutputBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "etl-output-${Stage}-${AWS::AccountId}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      # Output is written partitioned: curated/dt=YYYY-MM-DD/<order_id>.json
+
+  RunTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "etl-runs-${Stage}"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: content_hash
+          AttributeType: S
+      KeySchema:
+        - AttributeName: content_hash
+          KeyType: HASH
+      # content_hash as the partition key is the idempotency ledger:
+      # a conditional PutItem fails if the file was already processed.
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      SSESpecification:
+        SSEEnabled: true
+
+  # --------------------------------------------------------------- dead letter
+  DeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "etl-dlq-${Stage}"
+      MessageRetentionPeriod: 1209600 # 14 days to inspect + replay poison records
+      VisibilityTimeout: 180
+      SqsManagedSseEnabled: true
+
+  # ----------------------------------------------------------------- functions
+  EtlFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "etl-pipeline-${Stage}"
+      CodeUri: .
+      Handler: app.lambdas.etl_handler
+      Description: S3-triggered extract/transform/load with idempotency + DLQ
+      DeadLetterQueue:
+        Type: SQS
+        TargetArn: !GetAtt DeadLetterQueue.Arn
+      Events:
+        CsvUpload:
+          Type: S3
+          Properties:
+            Bucket: !Ref InputBucket
+            Events: s3:ObjectCreated:*
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: prefix
+                    Value: incoming/
+                  - Name: suffix
+                    Value: .csv
+        JsonUpload:
+          Type: S3
+          Properties:
+            Bucket: !Ref InputBucket
+            Events: s3:ObjectCreated:*
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: prefix
+                    Value: incoming/
+                  - Name: suffix
+                    Value: .json
+      Policies:
+        # Least privilege: read only the input prefix, write only curated
+        # output, conditional writes to the run table, send to the DLQ.
+        - Statement:
+            - Effect: Allow
+              Action: s3:GetObject
+              Resource: !Sub "${InputBucket.Arn}/incoming/*"
+            - Effect: Allow
+              Action: s3:PutObject
+              Resource: !Sub "${OutputBucket.Arn}/curated/*"
+            - Effect: Allow
+              Action:
+                - dynamodb:PutItem
+                - dynamodb:GetItem
+                - dynamodb:UpdateItem
+              Resource: !GetAtt RunTable.Arn
+            - Effect: Allow
+              Action: sqs:SendMessage
+              Resource: !GetAtt DeadLetterQueue.Arn
+
+  TransformFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "etl-transform-${Stage}"
+      CodeUri: .
+      Handler: app.lambdas.transform_handler
+      Description: Pure validate/normalize stage, invokable on its own
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: sqs:SendMessage
+              Resource: !GetAtt DeadLetterQueue.Arn
+
+  ScheduledFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "etl-scheduled-check-${Stage}"
+      CodeUri: .
+      Handler: app.lambdas.scheduled_handler
+      Description: EventBridge sweep - pipeline health and DLQ depth
+      Events:
+        HourlySweep:
+          Type: ScheduleV2
+          Properties:
+            ScheduleExpression: rate(1 hour)
+            Description: Hourly pipeline health / DLQ depth check
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:Scan
+                - dynamodb:GetItem
+              Resource: !GetAtt RunTable.Arn
+            - Effect: Allow
+              Action: sqs:GetQueueAttributes
+              Resource: !GetAtt DeadLetterQueue.Arn
+
+  # -------------------------------------------------------------------- alarms
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "etl-alarms-${Stage}"
+
+  AlarmSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlarmEmail
+    Properties:
+      TopicArn: !Ref AlarmTopic
+      Protocol: email
+      Endpoint: !Ref AlarmEmail
+
+  EtlErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "etl-function-errors-${Stage}"
+      AlarmDescription: ETL Lambda errors in 5 minutes
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref EtlFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+
+  DlqDepthAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "etl-dlq-depth-${Stage}"
+      AlarmDescription: Poison records waiting in the dead-letter queue
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt DeadLetterQueue.QueueName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+
+  EtlDurationAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "etl-function-duration-${Stage}"
+      AlarmDescription: ETL Lambda p95 duration approaching the timeout
+      Namespace: AWS/Lambda
+      MetricName: Duration
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref EtlFunction
+      ExtendedStatistic: p95
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 100000 # ms, of a 120 s timeout
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+
+Conditions:
+  HasAlarmEmail: !Not [!Equals [!Ref AlarmEmail, ""]]
+
+Outputs:
+  InputBucketName:
+    Description: Drop .csv/.json files under incoming/ to trigger the pipeline
+    Value: !Ref InputBucket
+  OutputBucketName:
+    Description: Curated partitioned output bucket
+    Value: !Ref OutputBucket
+  DeadLetterQueueUrl:
+    Description: Poison-record queue - inspect and replay from here
+    Value: !Ref DeadLetterQueue
+  RunTableName:
+    Description: DynamoDB run-tracking / idempotency table
+    Value: !Ref RunTable
+  EtlFunctionName:
+    Value: !Ref EtlFunction
