@@ -1,0 +1,1 @@
+[{"amount":"89.00","category":"Books","currency":"cad","customer_email":"Karl@Example.com","event_date":"2026-12-22","order_id":"ORD-3001","quantity":1,"status":"PAID"},{"amount":34.25,"category":"games","currency":"CAD","customer_email":"lena@example.com","event_date":"2026-12-22","order_id":"ORD-3002","quantity":2,"status":"paid"}]
