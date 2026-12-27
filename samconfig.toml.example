@@ -1,0 +1,10 @@
+# Copy to samconfig.toml (gitignored) or run `sam deploy --guided`.
+version = 0.1
+
+[default.deploy.parameters]
+stack_name = "aws-serverless-etl-dev"
+resolve_s3 = true
+s3_prefix = "aws-serverless-etl-dev"
+region = "ca-central-1"
+capabilities = "CAPABILITY_IAM"
+parameter_overrides = "Stage=dev"
