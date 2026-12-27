@@ -1,0 +1,4 @@
+order_id,customer_email,amount,currency,category,status,quantity,event_date
+ORD-2001,heidi@example.com,59.99,CAD,books,paid,1,2026-12-20
+ORD-2002,ivan@example.com,210.00,CAD,electronics,shipped,1,2026-12-21
+ORD-2003,judy@example.com,12.50,USD,games,pending,3,2026-12-21
